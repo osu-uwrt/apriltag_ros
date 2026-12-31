@@ -1,4 +1,5 @@
 // ros
+#include "pose_estimation.hpp"
 #include <apriltag_msgs/msg/april_tag_detection.hpp>
 #include <apriltag_msgs/msg/april_tag_detection_array.hpp>
 #ifdef cv_bridge_HPP
@@ -7,18 +8,15 @@
 #include <cv_bridge/cv_bridge.h>
 #endif
 #include <image_transport/camera_subscriber.hpp>
-#include <image_transport/image_transport.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_components/register_node_macro.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <sensor_msgs/msg/image.hpp>
-#include <tf2_ros/transform_broadcaster.h>
+#include <tf2_ros/transform_broadcaster.hpp>
 
 // apriltag
 #include "tag_functions.hpp"
 #include <apriltag.h>
-
-#include <Eigen/Dense>
 
 
 #define IF(N, V) \
@@ -46,9 +44,6 @@ bool assign_check(const rclcpp::Parameter& parameter, const std::string& name, T
     return false;
 }
 
-
-typedef Eigen::Matrix<double, 3, 3, Eigen::RowMajor> Mat3;
-
 rcl_interfaces::msg::ParameterDescriptor
 descr(const std::string& description, const bool& read_only = false)
 {
@@ -60,40 +55,22 @@ descr(const std::string& description, const bool& read_only = false)
     return descr;
 }
 
-void getPose(const matd_t& H,
-             const Mat3& Pinv,
-             geometry_msgs::msg::Transform& t,
-             const double size)
+const static std::unordered_map<std::string, rmw_qos_profile_t> qos_profiles{
+    {"default", rmw_qos_profile_default},
+    {"sensor_data", rmw_qos_profile_sensor_data},
+    {"system_default", rmw_qos_profile_system_default},
+};
+
+struct TagBundle
 {
-    // compute extrinsic camera parameter
-    // https://dsp.stackexchange.com/a/2737/31703
-    // H = K * T  =>  T = K^(-1) * H
-    const Mat3 T = Pinv * Eigen::Map<const Mat3>(H.data);
-    Mat3 R;
-    R.col(0) = T.col(0).normalized();
-    R.col(1) = T.col(1).normalized();
-    R.col(2) = R.col(0).cross(R.col(1));
+    std::set<int64_t> ids;
+    std::unordered_map<int, double> id_to_size;
+    std::unordered_map<int, std::vector<double>> id_to_tf;
+    std::string frame_id;
+};
 
-    // rotate by half rotation about x-axis to have z-axis
-    // point upwards orthogonal to the tag plane
-    R.col(1) *= -1;
-    R.col(2) *= -1;
-
-    // the corner coordinates of the tag in the canonical frame are (+/-1, +/-1)
-    // hence the scale is half of the edge size
-    const Eigen::Vector3d tt = T.rightCols<1>() / ((T.col(0).norm() + T.col(0).norm()) / 2.0) * (size / 2.0);
-
-    const Eigen::Quaterniond q(R);
-
-    t.translation.x = tt.x();
-    t.translation.y = tt.y();
-    t.translation.z = tt.z();
-    t.rotation.w = q.w();
-    t.rotation.x = q.x();
-    t.rotation.y = q.y();
-    t.rotation.z = q.z();
-}
-
+typedef std::shared_ptr<TagBundle> TagBundlePtr;
+typedef std::vector<TagBundlePtr> TagBundleVec;
 
 class AprilTagNode : public rclcpp::Node {
 public:
@@ -105,21 +82,27 @@ private:
     const OnSetParametersCallbackHandle::SharedPtr cb_parameter;
 
     apriltag_family_t* tf;
-    apriltag_detector_t* const td;
+    apriltag_detector_t* td;
 
     // parameter
     std::mutex mutex;
     double tag_edge_size;
     std::atomic<int> max_hamming;
     std::atomic<bool> profile;
+    std::set<int64_t> tag_ids;
+    TagBundleVec all_tag_bundles;
+    std::unordered_map<int64_t, TagBundleVec> tag_id_to_bundles;
     std::unordered_map<int, std::string> tag_frames;
     std::unordered_map<int, double> tag_sizes;
+    const rmw_qos_profile_t qos_profile;
 
     std::function<void(apriltag_family_t*)> tf_destructor;
 
-    const image_transport::CameraSubscriber sub_cam;
+    image_transport::CameraSubscriber sub_cam;
     const rclcpp::Publisher<apriltag_msgs::msg::AprilTagDetectionArray>::SharedPtr pub_detections;
     tf2_ros::TransformBroadcaster tf_broadcaster;
+
+    pose_estimation_f estimate_pose = nullptr;
 
     void onCamera(const sensor_msgs::msg::Image::ConstSharedPtr& msg_img, const sensor_msgs::msg::CameraInfo::ConstSharedPtr& msg_ci);
 
@@ -134,10 +117,31 @@ AprilTagNode::AprilTagNode(const rclcpp::NodeOptions& options)
     // parameter
     cb_parameter(add_on_set_parameters_callback(std::bind(&AprilTagNode::onParameter, this, std::placeholders::_1))),
     td(apriltag_detector_create()),
+    qos_profile(qos_profiles.at(declare_parameter("qos_profile", "default", descr("qos profile to use. 'default', 'sensor_data' or 'system_default'", true)))),
     // topics
-    sub_cam(image_transport::create_camera_subscription(this, "image_rect", std::bind(&AprilTagNode::onCamera, this, std::placeholders::_1, std::placeholders::_2), declare_parameter("image_transport", "raw", descr({}, true)), rmw_qos_profile_sensor_data)),
+    sub_cam{
+#ifdef image_transport_NODE_INTERFACE
+        image_transport::RequiredInterfaces{*this},
+#else
+        this,
+#endif
+        this->get_node_topics_interface()->resolve_topic_name("image_rect"),
+        std::bind(&AprilTagNode::onCamera, this, std::placeholders::_1, std::placeholders::_2),
+        declare_parameter("image_transport", "raw", descr({}, true)),
+#ifdef image_transport_QoS
+        rclcpp::QoS{rclcpp::QoSInitialization::from_rmw(qos_profile), qos_profile}
+#else
+        qos_profile
+#endif
+    },
     pub_detections(create_publisher<apriltag_msgs::msg::AprilTagDetectionArray>("detections", rclcpp::QoS(1))),
-    tf_broadcaster(this)
+    tf_broadcaster(
+#ifdef tf2_ros_NODE_INTERFACE
+        tf2_ros::TransformBroadcaster::RequiredInterfaces { *this }
+#else
+        this
+#endif
+    )
 {
     // read-only parameters
     const std::string tag_family = declare_parameter("family", "36h11", descr("tag family", true));
@@ -147,6 +151,24 @@ AprilTagNode::AprilTagNode(const rclcpp::NodeOptions& options)
     const auto ids = declare_parameter("tag.ids", std::vector<int64_t>{}, descr("tag ids", true));
     const auto frames = declare_parameter("tag.frames", std::vector<std::string>{}, descr("tag frame names per id", true));
     const auto sizes = declare_parameter("tag.sizes", std::vector<double>{}, descr("tag sizes per id", true));
+    tag_ids.insert(ids.begin(), ids.end());
+
+    const std::vector<std::string> bundle_names = declare_parameter("tag_bundles.bundle_names", std::vector<std::string>{}, descr("tag bundle names", true));
+    // get method for estimating tag pose
+    const std::string& pose_estimation_method =
+        declare_parameter("pose_estimation_method", "pnp",
+                          descr("pose estimation method: \"pnp\" (more accurate) or \"homography\" (faster), "
+                                "set to \"\" (empty) to disable pose estimation",
+                                true));
+
+    if(!pose_estimation_method.empty()) {
+        if(pose_estimation_methods.count(pose_estimation_method)) {
+            estimate_pose = pose_estimation_methods.at(pose_estimation_method);
+        }
+        else {
+            RCLCPP_ERROR_STREAM(get_logger(), "Unknown pose estimation method '" << pose_estimation_method << "'.");
+        }
+    }
 
     // detector parameters in "detector" namespace
     declare_parameter("detector.threads", td->nthreads, descr("number of threads"));
@@ -158,6 +180,21 @@ AprilTagNode::AprilTagNode(const rclcpp::NodeOptions& options)
 
     declare_parameter("max_hamming", 0, descr("reject detections with more corrected bits than allowed"));
     declare_parameter("profile", false, descr("print profiling information to stdout"));
+
+    for(const std::string& bundle_name : bundle_names) {
+        TagBundlePtr bundle = std::make_shared<TagBundle>();
+
+        bundle->frame_id = bundle_name;
+        const std::vector<int64_t> bundle_ids_vector = declare_parameter("tag_bundles." + bundle_name + ".ids", std::vector<int64_t>{}, descr("bundle ids", true));
+        bundle->ids = std::set<int64_t>(bundle_ids_vector.begin(), bundle_ids_vector.end());
+        for(const int64_t& id : bundle->ids) {
+            tag_id_to_bundles[id].push_back(bundle);
+            const std::string prefix = "tag_bundles." + bundle_name + "." + std::to_string(id);
+            bundle->id_to_size[id] = declare_parameter(prefix + ".size", 1.0, descr("bundle size", true));
+            bundle->id_to_tf[id] = declare_parameter(prefix + ".transform", std::vector<double>{}, descr("bundle transform", true));
+        }
+        all_tag_bundles.push_back(bundle);
+    }
 
     if(!frames.empty()) {
         if(ids.size() != frames.size()) {
@@ -186,15 +223,32 @@ AprilTagNode::AprilTagNode(const rclcpp::NodeOptions& options)
 
 AprilTagNode::~AprilTagNode()
 {
+    // unsubscribe, then wait for an in-flight callback to release the mutex
+    sub_cam.shutdown();
+    const std::lock_guard<std::mutex> lock(mutex);
     apriltag_detector_destroy(td);
+    td = nullptr;
     tf_destructor(tf);
 }
 
 void AprilTagNode::onCamera(const sensor_msgs::msg::Image::ConstSharedPtr& msg_img,
                             const sensor_msgs::msg::CameraInfo::ConstSharedPtr& msg_ci)
 {
-    // precompute inverse projection matrix
-    const Mat3 Pinv = Eigen::Map<const Eigen::Matrix<double, 3, 4, Eigen::RowMajor>>(msg_ci->p.data()).leftCols<3>().inverse();
+    const std::lock_guard<std::mutex> lock(mutex);
+
+    // a callback that the executor dispatched before it noticed the unsubscribe
+    if(td == nullptr) { return; }
+
+    // camera intrinsics for rectified images
+    const std::array<double, 4> intrinsics = {msg_ci->p[0], msg_ci->p[5], msg_ci->p[2], msg_ci->p[6]};
+
+    // check for valid intrinsics
+    const bool calibrated = msg_ci->width && msg_ci->height &&
+                            intrinsics[0] && intrinsics[1] && intrinsics[2] && intrinsics[3];
+
+    if(estimate_pose != nullptr && !calibrated) {
+        RCLCPP_WARN_STREAM(get_logger(), "The camera is not calibrated! Set 'pose_estimation_method' to \"\" (empty) to disable pose estimation and this warning.");
+    }
 
     // convert to 8bit monochrome image
     const cv::Mat img_uint8 = cv_bridge::toCvShare(msg_img, "mono8")->image;
@@ -202,9 +256,7 @@ void AprilTagNode::onCamera(const sensor_msgs::msg::Image::ConstSharedPtr& msg_i
     image_u8_t im{img_uint8.cols, img_uint8.rows, img_uint8.cols, img_uint8.data};
 
     // detect tags
-    mutex.lock();
     zarray_t* detections = apriltag_detector_detect(td, &im);
-    mutex.unlock();
 
     if(profile)
         timeprofile_display(td->tp);
@@ -213,6 +265,7 @@ void AprilTagNode::onCamera(const sensor_msgs::msg::Image::ConstSharedPtr& msg_i
     msg_detections.header = msg_img->header;
 
     std::vector<geometry_msgs::msg::TransformStamped> tfs;
+    std::unordered_map<TagBundlePtr, std::vector<apriltag_detection_t*>> bundle_detections;
 
     for(int i = 0; i < zarray_size(detections); i++) {
         apriltag_detection_t* det;
@@ -223,11 +276,17 @@ void AprilTagNode::onCamera(const sensor_msgs::msg::Image::ConstSharedPtr& msg_i
                      i, det->family->nbits, det->family->h, det->id,
                      det->hamming, det->decision_margin);
 
-        // ignore untracked tags
-        if(!tag_frames.empty() && !tag_frames.count(det->id)) { continue; }
-
         // reject detections with more corrected bits than allowed
         if(det->hamming > max_hamming) { continue; }
+
+        if(tag_id_to_bundles.count(det->id)) {
+            for(const TagBundlePtr& bundle : tag_id_to_bundles[det->id]) {
+                bundle_detections[bundle].push_back(det);
+            }
+        }
+
+        // ignore untracked tags
+        if(!tag_frames.empty() && !tag_frames.count(det->id)) { continue; }
 
         // detection
         apriltag_msgs::msg::AprilTagDetection msg_detection;
@@ -242,17 +301,32 @@ void AprilTagNode::onCamera(const sensor_msgs::msg::Image::ConstSharedPtr& msg_i
         msg_detections.detections.push_back(msg_detection);
 
         // 3D orientation and position
-        geometry_msgs::msg::TransformStamped tf;
-        tf.header = msg_img->header;
-        // set child frame name by generic tag name or configured tag name
-        tf.child_frame_id = tag_frames.count(det->id) ? tag_frames.at(det->id) : std::string(det->family->name) + ":" + std::to_string(det->id);
-        getPose(*(det->H), Pinv, tf.transform, tag_sizes.count(det->id) ? tag_sizes.at(det->id) : tag_edge_size);
-
-        tfs.push_back(tf);
+        if(estimate_pose != nullptr && calibrated) {
+            if(tag_id_to_bundles.count(det->id) && !tag_ids.count(det->id)) { continue; }
+            geometry_msgs::msg::TransformStamped tf;
+            tf.header = msg_img->header;
+            // set child frame name by generic tag name or configured tag name
+            tf.child_frame_id = tag_frames.count(det->id) ? tag_frames.at(det->id) : std::string(det->family->name) + ":" + std::to_string(det->id);
+            const double size = tag_sizes.count(det->id) ? tag_sizes.at(det->id) : tag_edge_size;
+            tf.transform = estimate_pose(det, intrinsics, size);
+            tfs.push_back(tf);
+        }
     }
 
     pub_detections->publish(msg_detections);
-    tf_broadcaster.sendTransform(tfs);
+
+    if(estimate_pose != nullptr) {
+        for(const auto& bundle_detection : bundle_detections) {
+            const TagBundlePtr& bundle = bundle_detection.first;
+            const std::vector<apriltag_detection_t*>& detections = bundle_detection.second;
+            geometry_msgs::msg::TransformStamped bundle_transform_stamped;
+            bundle_transform_stamped.header = msg_img->header;
+            bundle_transform_stamped.child_frame_id = bundle->frame_id;
+            bundle_transform_stamped.transform = pnp_bundle(detections, intrinsics, bundle->id_to_size, bundle->id_to_tf);
+            tf_broadcaster.sendTransform(bundle_transform_stamped);
+        }
+        tf_broadcaster.sendTransform(tfs);
+    }
 
     apriltag_detections_destroy(detections);
 }
